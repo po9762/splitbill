@@ -69,6 +69,9 @@ button:focus-visible,label.btn:focus-within{outline:3px solid var(--accent-sterk
 .bar-progress{height:6px;background:var(--lijn);border-radius:6px;overflow:hidden}
 .bar-progress i{display:block;height:100%;width:0;background:var(--accent);transition:width .2s}
 
+.raw summary{font-size:14px;color:var(--accent-sterk);font-weight:bold;cursor:pointer;padding-block:4px}
+.raw pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;line-height:1.35;background:var(--achtergrond);border-radius:10px;padding:10px;margin:6px 0 0;max-height:240px;overflow:auto}
+
 /* lijnen bewerken */
 .lines{display:grid}
 .eline{display:grid;grid-template-columns:52px 1fr 84px;gap:6px;padding-block:10px;border-top:1px solid var(--lijn)}
@@ -168,6 +171,7 @@ button:focus-visible,label.btn:focus-within{outline:3px solid var(--accent-sterk
       </div>
       <div class="bar-progress" id="prog" hidden><i id="progBar"></i></div>
       <p class="status" id="ocrStatus">Draai de foto tot de tekst rechtop staat en tik op Lees rekening.</p>
+      <details class="raw" id="ocrRaw" hidden><summary>Toon wat de app gelezen heeft</summary><pre id="ocrRawText"></pre></details>
     </div>
     <div class="lines" id="lines"></div>
     <div class="sumline" id="sumLine" hidden><span>Som lijnen</span><span id="sumVal"></span></div>
@@ -374,7 +378,7 @@ $("resetBtn").onclick=e=>{
   const b=e.currentTarget;
   if(!armed){armed=true;b.textContent="Zeker? Tik nog eens";setTimeout(()=>{armed=false;b.textContent="Nieuwe rekening"},2500);return}
   armed=false;b.textContent="Nieuwe rekening";
-  S.items=[];S.billTotal=null;img=null;rot=0;$("photoBox").hidden=true;
+  S.items=[];S.billTotal=null;img=null;rot=0;$("photoBox").hidden=true;$("ocrRaw").hidden=true;
   save();renderLines();renderSplit();renderResult();
 };
 
@@ -450,11 +454,13 @@ $("ocrBtn").onclick=async()=>{
       setStatus(i?`Niets gevonden, gedraaid proberen (${i}/3)…`:"Rekening lezen…");progress(0);
       const cv=document.createElement("canvas");drawTo(cv,2400,true,order[i]);
       const {data}=await worker.recognize(cv);
-      window.lastOcrText=data.text;const r=parseReceipt(data.text);
+      window.lastOcrText=data.text;const r=parseReceipt(data.text);r.text=data.text;
       if(!best||r.items.length>best.items.length)best=Object.assign(r,{rot:order[i]});
       if(r.items.length>=2)break;
     }
-    if(!best.items.length){setStatus("Geen lijnen herkend. Neem een scherpere foto, recht van voren, of vul de lijnen zelf in.","warn");return}
+    $("ocrRawText").textContent=best.text||"(geen tekst)";$("ocrRaw").hidden=false;
+    if(!best.items.length){$("ocrRaw").open=true;setStatus("Geen lijnen herkend. Hieronder staat wat de app las. Neem een scherpere foto, recht van voren en dicht genoeg, of vul de lijnen zelf in.","warn");return}
+    $("ocrRaw").open=false;
     if(best.rot!==rot){rot=best.rot;drawTo($("preview"),1100,false)}
     S.items=best.items.map(x=>newItem(x.n,x.q,x.p));S.billTotal=best.total;
     const sum=S.items.reduce((a,i)=>a+num(i.p),0);
@@ -476,20 +482,52 @@ $("ocrBtn").onclick=async()=>{
   }
 };
 function cleanName(s){return s.replace(/^[^A-Za-zÀ-ÿ0-9]+|[^A-Za-zÀ-ÿ0-9)'’.]+$/g,"").replace(/\s{2,}/g," ").trim()}
+/*
+ * Lijnen van een kasticket herkennen. Werkt met verschillende opmaken, o.a.:
+ *   8 Christal 25cl 20,80      8 x Cola 21,60      8x Cola € 21,60 A
+ *   Cola 8 x 2,70 21,60        Cola 8 2,70 21,60   Cola 21,60 (aantal 1)
+ *   Cola                       (naam en prijs op twee regels)
+ *   8 x 2,70 21,60
+ * Alles na de lijn met het totaal wordt overgeslagen (betaling, btw, ...).
+ */
+const OVERSLAAN=/subtot|\bbtw\b|\btva\b|\bvat\b|\bnetto\b|kaart|bancontact|maestro|\bvisa\b|payconiq|\bcash\b|contant|wissel|terug|betaald|betaling|ticket|\btafel\b|\btable\b|datum|\bdate\b|\buur\b|\btel\b|ondern|kassa|bediend|bedankt|\bdank\b|merci|www\.|@|%|\bklant\b|korting.*%|^#|^naam\b|^prijs\b/i;
+const PRIJS=/(?<![\d.,])(-?\d{1,4})[.,](\d{2})(?![.,]?\d)/g;
 function parseReceipt(text){
   const lines=text.split(/\r?\n/).map(l=>l.replace(/[|_—]/g," ").replace(/\s+/g," ").trim()).filter(Boolean);
-  const items=[],names=[],prices=[];let total=null,stop=false;
+  const items=[],names=[],loosePrices=[];let total=null,losseNaam=null;
   for(let l of lines){
-    l=l.replace(/^[lI|!](?=\s)/,"1").replace(/^O(?=\s)/,"0");
-    if(/^totaal\b/i.test(l)){const m=l.match(/(\d{1,4}[.,]\d{2})/);if(m&&total==null)total=num(m[1]);stop=true;continue}
-    if(stop){if(total==null){const m=l.match(/(?:totaal|kaart|betaald)\D*(\d{1,4}[.,]\d{2})/i);if(m)total=num(m[1])}continue}
-    if(/^(#|naam|prijs|btw|betaling)\b/i.test(l)||/%/.test(l))continue;
-    let m=l.match(/^(\d{1,2})\s*[xX×]?\s+(.*?[A-Za-zÀ-ÿ].*?)\s+€?\s*(\d{1,4}[.,]\d{2})\s*€?$/);
-    if(m){items.push({q:+m[1],n:cleanName(m[2]),p:num(m[3])});continue}
-    m=l.match(/^(\d{1,2})\s+([A-Za-zÀ-ÿ].*)$/);if(m){names.push({q:+m[1],n:cleanName(m[2])});continue}
-    m=l.match(/^€?\s*(\d{1,4}[.,]\d{2})$/);if(m)prices.push(num(m[1]));
+    l=l.replace(/^[lI|!](?=\s*[xX×*]?\s)/,"1").replace(/^O(?=\s)/,"0").replace(/€|\bEUR\b/gi," ").replace(/\s+[A-D]$/,"").replace(/\s+/g," ").trim();
+    const prijzen=[...l.matchAll(PRIJS)].map(m=>num(m[0]));
+    /* totaal: neem de laatste prijs op die lijn, daarna stoppen */
+    if(/\b(totaal|total|te betalen)\b/i.test(l)&&!/sub/i.test(l)){if(prijzen.length&&total==null)total=prijzen[prijzen.length-1];if(total!=null||items.length)break;continue}
+    if(OVERSLAAN.test(l)){losseNaam=null;continue}
+    if(!prijzen.length){
+      const nm=l.match(/^(\d{1,2})\s*[xX×*]?\s+([A-Za-zÀ-ÿ].*)$/);
+      if(nm)names.push({q:+nm[1],n:cleanName(nm[2])});
+      losseNaam=/[A-Za-zÀ-ÿ]{2}/.test(l)?l:null;
+      continue;
+    }
+    const lijnTotaal=prijzen[prijzen.length-1];
+    if(!(lijnTotaal>0)){losseNaam=null;continue}
+    let rest=l.replace(PRIJS," ").replace(/\s+/g," ").trim();
+    let q=null,m;
+    if((m=rest.match(/^(\d{1,2})\s*[xX×*]?\s+(?=\D)/))){q=+m[1];rest=rest.slice(m[0].length)}
+    else if((m=rest.match(/(?:^|\s)(\d{1,2})\s*[xX×*](?:\s|$)/))){q=+m[1];rest=rest.replace(m[0]," ")}
+    else if(prijzen.length>=2&&(m=rest.match(/\s(\d{1,2})$/))){q=+m[1];rest=rest.slice(0,-m[0].length)}
+    if(prijzen.length>=2){
+      const eenheid=prijzen[prijzen.length-2];
+      if(q==null&&eenheid>0){const r=lijnTotaal/eenheid;if(Math.abs(r-Math.round(r))<0.02)q=Math.round(r)}
+    }
+    if(!q||q>50)q=1;
+    let naam=cleanName(rest);
+    if(!/[A-Za-zÀ-ÿ]{2}/.test(naam)){
+      if(losseNaam){naam=cleanName(losseNaam.replace(/^(\d{1,2})\s*[xX×*]?\s+/,(x,a)=>{if(q===1)q=+a;return ""}))}
+      else{loosePrices.push(lijnTotaal);continue}
+    }
+    items.push({q,n:naam,p:lijnTotaal});losseNaam=null;
   }
-  if(!items.length&&names.length&&names.length===prices.length)names.forEach((x,i)=>items.push({...x,p:prices[i]}));
+  /* kolommen apart gelezen: namen en prijzen in dezelfde volgorde koppelen */
+  if(!items.length&&names.length&&names.length===loosePrices.length)names.forEach((x,i)=>items.push({...x,p:loosePrices[i]}));
   return {items,total};
 }
 
